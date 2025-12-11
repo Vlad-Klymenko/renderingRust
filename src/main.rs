@@ -1,9 +1,11 @@
-use minifb::{Scale, Window, WindowOptions, Key};
-use std::time::Duration;
+use minifb::{Key, Scale, Window, WindowOptions};
+use std::time::{Duration, Instant};
 
-const W: usize = 250;
-const H: usize = 250;
+const W: usize = 500;
+const H: usize = 500;
 
+// Added Clone and Copy so we can pass vectors easily during clipping
+#[derive(Clone, Copy)]
 struct Vector3 {
     x: f32,
     y: f32,
@@ -29,6 +31,9 @@ impl Vector3 {
 
     fn normalise(&self) -> Vector3 {
         let length = (self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
+        if length == 0.0 {
+            return Vector3::new(0.0, 0.0, 0.0);
+        }
         Vector3 {
             x: self.x / length,
             y: self.y / length,
@@ -39,13 +44,6 @@ impl Vector3 {
 
 fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-}
-
-fn coordToIndex(w: i32, h: i32, vec: Vector3) -> i32  {
-    let x = vec.x as i32;
-    let y = vec.y as i32;
-    let z = vec.z as i32;
-    return x + y * w + z * w * h;
 }
 
 struct Point {
@@ -83,7 +81,6 @@ impl Graph {
 }
 
 fn pyramidScene() -> Graph {
-    // new graph
     let mut graph = Graph::new();
     let base_size = 10.0;
     let height = 15.0;
@@ -108,63 +105,82 @@ fn pyramidScene() -> Graph {
     graph
 }
 
+// --- NEW RENDERING PIPELINE FUNCTIONS ---
 
+// 1. Transform World Space -> Camera Space
+fn world_to_camera(
+    p: &Vector3,
+    cam_pos: &Vector3,
+    cam_r: &Vector3,
+    cam_u: &Vector3,
+    cam_f: &Vector3,
+) -> Vector3 {
+    // relative position to camera
+    let rel = Vector3::new(
+        p.x - cam_pos.x,
+        p.y - cam_pos.y,
+        p.z - cam_pos.z);
 
-fn pointToScreen(p: &Point, camLoc: &Vector3, camDir: &Vector3) -> Vec<f32> {
-    // set pos to relative to camera
-
-    let relPosVec = Vector3::new(
-                        p.vec.x - camLoc.x,
-                        p.vec.y - camLoc.y,
-                        p.vec.z - camLoc.z
-    );
-
-    // define relative camera basis vectors
-    let camF = camDir.normalise();
-    let worldUp = Vector3::new(0.0, 1.0, 0.0);
-    let camR = camF.cross(&worldUp).normalise();
-    let camU = camR.cross(&camF).normalise();
-
-    // transform point to camera space
-    let transformedVec = Vector3::new(
-        relPosVec.dot(&camR),
-        relPosVec.dot(&camU),
-        relPosVec.dot(&camF),
-    );
-
-    if transformedVec.z <= 0.1 {
-        return vec![9999.0, 9999.0]; // behind camera or too close
-    }
-
-    let f: f32 = 20.0;
-    let y1 = -(f/transformedVec.z) * transformedVec.x;
-    let y2 = -(f/transformedVec.z) * transformedVec.y;
-
-    return vec![y1, y2];
+    Vector3::new(
+        rel.dot(cam_r), // Right
+        rel.dot(cam_u), // Up
+        rel.dot(cam_f)) // Forward (z depth)
 }
 
-// point to screen projection with camera position and direction
-// fn pointToScreen(p: &Point, cam: Vec<f32>, cam_dir: Vec<f32>) -> Vec<f32> {
-//     // set to relative to camera
-//     let x1 = p.x - cam[0];
-//     let x2 = p.y - cam[1];
-//     let x3 = p.z - cam[2];
-//
-//     // simple perspective projection
-//     let f: f32 = 2.0;
-//     let y1 = -(f/x3) * x1;
-//     let y2 = -(f/x3) * x2;
-//
-//     return vec![y1, y2];
-// }
+// 2. Clip Line
+// Cuts the line if it passes through the "Near Plane" (Z=0.1)
+fn clip_line_z(p1: Vector3, p2: Vector3, near: f32) -> Option<(Vector3, Vector3)> {
+    // Both behind camera? Don't draw.
+    if p1.z < near && p2.z < near {
+        return None;
+    }
 
-// Bresenham’s line algorithm
-fn drawLine(buffer: &mut Vec<u32>, w: usize, h: usize, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
-    // difference between points components
+    // Both in front? Draw full line.
+    if p1.z >= near && p2.z >= near {
+        return Some((p1, p2));
+    }
+
+    // One in front, one behind. Calculate intersection point.
+    let (front, back) = if p1.z > p2.z { (p1, p2) } else { (p2, p1) };
+
+    // 't' is the percentage of the line where the intersection happens (0.0 to 1.0)
+    let t = (near - back.z) / (front.z - back.z);
+
+    let intersect = Vector3::new(
+        back.x + t * (front.x - back.x),
+        back.y + t * (front.y - back.y),
+        near,
+    );
+
+    Some((front, intersect))
+}
+
+// 3. Project Camera Space -> Screen Coordinates (2D)
+fn project_to_screen(v: &Vector3, w: f32, h: f32) -> (i32, i32) {
+    let f: f32 = 40.0;
+    // We can safely divide by Z now because clipping ensures Z >= 0.1
+    let y1 = -(f / v.z) * v.x;
+    let y2 = -(f / v.z) * v.y;
+
+    let x = (y1 * 10.0 + w / 2.0) as i32;
+    let y = (y2 * 10.0 + h / 2.0) as i32;
+    (x, y)
+}
+
+// ----------------------------------------
+
+fn drawLine(
+    buffer: &mut Vec<u32>,
+    w: usize,
+    h: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: u32,
+) {
     let dx = (x1 - x0).abs();
     let dy = (y1 - y0).abs();
-
-    // step direction per axis
     let sx = if x0 < x1 { 1 } else { -1 };
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx - dy;
@@ -172,12 +188,10 @@ fn drawLine(buffer: &mut Vec<u32>, w: usize, h: usize, x0: i32, y0: i32, x1: i32
     let mut y = y0;
 
     loop {
-        // set pixel
         if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
             buffer[(y as usize) * w + (x as usize)] = color;
         }
 
-        // check if reached end point
         if x == x1 && y == y1 {
             break;
         }
@@ -192,10 +206,7 @@ fn drawLine(buffer: &mut Vec<u32>, w: usize, h: usize, x0: i32, y0: i32, x1: i32
             y += sy;
         }
     }
-
 }
-
-use std::time::Instant;
 
 fn handle_camera_input(
     window: &Window,
@@ -205,11 +216,10 @@ fn handle_camera_input(
     pitch: &mut f32,
     dt: f32,
 ) {
-    let move_speed = 10.0; // units per second
-    let rot_speed = 1.5; // radians per second
+    let move_speed = 10.0;
+    let rot_speed = 1.5;
     let world_up = Vector3::new(0.0, 1.0, 0.0);
 
-    // rotation via arrow keys
     if window.is_key_down(Key::Left) {
         *yaw -= rot_speed * dt;
     }
@@ -222,16 +232,18 @@ fn handle_camera_input(
     if window.is_key_down(Key::Down) {
         *pitch -= rot_speed * dt;
     }
-    // clamp pitch to avoid gimbal flip
-    let max_pitch = 1.49f32;
-    if *pitch > max_pitch { *pitch = max_pitch; }
-    if *pitch < -max_pitch { *pitch = -max_pitch; }
 
-    // rebuild cam_dir from yaw/pitch (yaw = around Y, pitch = up/down)
+    let max_pitch = 1.5;
+    if *pitch > max_pitch {
+        *pitch = max_pitch;
+    }
+    if *pitch < -max_pitch {
+        *pitch = -max_pitch;
+    }
+
     let cp = pitch.cos();
     *cam_dir = Vector3::new(yaw.sin() * cp, pitch.sin(), yaw.cos() * cp);
 
-    // movement via WASD (forward/back, strafe)
     let forward = cam_dir.normalise();
     let right = forward.cross(&world_up).normalise();
 
@@ -246,14 +258,14 @@ fn handle_camera_input(
         cam_pos.z -= forward.z * move_speed * dt;
     }
     if window.is_key_down(Key::A) {
-        cam_pos.x -= right.x * move_speed * dt;
-        cam_pos.y -= right.y * move_speed * dt;
-        cam_pos.z -= right.z * move_speed * dt;
-    }
-    if window.is_key_down(Key::D) {
         cam_pos.x += right.x * move_speed * dt;
         cam_pos.y += right.y * move_speed * dt;
         cam_pos.z += right.z * move_speed * dt;
+    }
+    if window.is_key_down(Key::D) {
+        cam_pos.x -= right.x * move_speed * dt;
+        cam_pos.y -= right.y * move_speed * dt;
+        cam_pos.z -= right.z * move_speed * dt;
     }
 }
 
@@ -261,52 +273,86 @@ fn main() {
     let graph = pyramidScene();
 
     let mut window = Window::new(
-        "100x100 pixel buffer",
+        "3D Wireframe - WASD to move, Arrows to look",
         W,
         H,
         WindowOptions {
-            scale: Scale::X8, // make it visible; use X1 for a tiny 100x100 window
+            scale: Scale::X4,
             ..WindowOptions::default()
         },
     )
-    .unwrap();
+        .unwrap();
 
-    // Reduce CPU usage
-    window.limit_update_rate(Some(Duration::from_micros(16_666))); // ~60 FPS
+    window.limit_update_rate(Some(Duration::from_micros(16_666)));
 
     let mut buffer: Vec<u32> = vec![0; W * H];
 
-    let mut camPosVec = Vector3::new(0.0, 5.0, -20.0);
+    let mut camPosVec = Vector3::new(0.0, 5.0, -30.0);
     let mut yaw: f32 = 0.0;
     let mut pitch: f32 = 0.0;
     let mut camDirVec = Vector3::new(0.0, 0.0, 1.0);
     let mut last = Instant::now();
 
     while window.is_open() {
-        // clear buffer
+        // 1. Clear buffer
         for i in 0..buffer.len() {
             buffer[i] = rgb(0, 0, 0);
         }
 
+        // 2. Time delta
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f32();
         last = now;
 
-        handle_camera_input(&window, &mut camPosVec, &mut camDirVec, &mut yaw, &mut pitch, dt);
+        // 3. Input
+        handle_camera_input(
+            &window,
+            &mut camPosVec,
+            &mut camDirVec,
+            &mut yaw,
+            &mut pitch,
+            dt,
+        );
 
-        // draw lines for each edge in the graph
+        // 4. Calculate Camera Matrix Basis (Only once per frame!)
+        let cam_f = camDirVec.normalise();
+        let world_up = Vector3::new(0.0, 1.0, 0.0);
+        // If looking straight up/down, cross product fails.
+        // Simple fix: if forward is too close to up, use fallback.
+        let mut cam_r = cam_f.cross(&world_up);
+        if cam_r.x == 0.0 && cam_r.y == 0.0 && cam_r.z == 0.0 {
+            cam_r = Vector3::new(1.0, 0.0, 0.0);
+        } else {
+            cam_r = cam_r.normalise();
+        }
+        let cam_u = cam_r.cross(&cam_f).normalise();
+
+        // 5. Render Loop
         for (i, point) in graph.points.iter().enumerate() {
-            let screenPos = pointToScreen(point, &camPosVec, &camDirVec);
-            let x0 = (screenPos[0] * 10.0 + (W as f32) / 2.0) as i32;
-            let y0 = (screenPos[1] * 10.0 + (H as f32) / 2.0) as i32;
+            // Transform point A to camera space
+            let p1_cam = world_to_camera(&point.vec, &camPosVec, &cam_r, &cam_u, &cam_f);
 
             for &neighbour_id in &graph.neighbours[i] {
-                let neighbour = &graph.points[neighbour_id];
-                let neighbourScreenPos = pointToScreen(neighbour, &camPosVec, &camDirVec);
-                let x1 = (neighbourScreenPos[0] * 10.0 + (W as f32) / 2.0) as i32;
-                let y1 = (neighbourScreenPos[1] * 10.0 + (H as f32) / 2.0) as i32;
+                // Optimization: Avoid drawing the same line twice (A->B and B->A)
+                if i > neighbour_id {
+                    continue;
+                }
 
-                drawLine(&mut buffer, W, H, x0, y0, x1, y1, rgb(255, 255, 255));
+                let neighbour = &graph.points[neighbour_id];
+
+                // Transform point B to camera space
+                let p2_cam = world_to_camera(&neighbour.vec, &camPosVec, &cam_r, &cam_u, &cam_f);
+
+                // CLIP against near plane (0.1)
+                // This ensures we never project anything with Z <= 0
+                if let Some((c1, c2)) = clip_line_z(p1_cam, p2_cam, 0.1) {
+
+                    // Project valid segment to screen
+                    let (x0, y0) = project_to_screen(&c1, W as f32, H as f32);
+                    let (x1, y1) = project_to_screen(&c2, W as f32, H as f32);
+
+                    drawLine(&mut buffer, W, H, x0, y0, x1, y1, rgb(255, 255, 255));
+                }
             }
         }
 
